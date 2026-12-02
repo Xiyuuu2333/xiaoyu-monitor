@@ -1,0 +1,7 @@
+secrets.json
+widget_state.json
+agy_quota_bridge.json
+crash.log
+__pycache__/
+*.pyc
+lhm/
