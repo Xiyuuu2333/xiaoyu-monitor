@@ -1,11 +1,13 @@
 """Xiaoyu Windows Lightweight Desktop Widget (Tkinter + LAN HTTP Dashboard)."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import socket
 import sys
 import threading
 import tkinter as tk
+from tkinter import simpledialog
 from pathlib import Path
 from typing import Any
 
@@ -298,7 +300,8 @@ class XiaoyuDesktopWidget:
         # Gemini
         gem_row = tk.Frame(api_card, bg=CARD)
         gem_row.pack(fill="x")
-        tk.Label(gem_row, text="Gemini ($10)", font=FONT_SMALL, fg=TEXT, bg=CARD).pack(side="left")
+        self.gem_title = tk.Label(gem_row, text="Gemini ($10)", font=FONT_SMALL, fg=TEXT, bg=CARD)
+        self.gem_title.pack(side="left")
         gem_bill = tk.Label(gem_row, text="账单↗", font=FONT_SMALL, fg=ACCENT, bg=CARD, cursor="hand2")
         gem_bill.pack(side="right")
         gem_bill.bind("<Button-1>", lambda e: actions.open_ai_studio_billing())
@@ -367,10 +370,12 @@ class XiaoyuDesktopWidget:
     def _build_context_menu(self) -> None:
         self.menu = tk.Menu(self.root, tearoff=0, bg=CARD, fg=TEXT, activebackground=BTN_HOVER)
         self.menu.add_command(label="立即刷新", command=lambda: self._tick(force_usage=True))
+        self.menu.add_command(label="校准 Gemini 余额...", command=self._calibrate_gemini_balance)
         self.menu.add_command(label="切换迷你条 / 完整卡片", command=self._toggle_mini)
         self.menu.add_command(label="切换窗口置顶", command=self._toggle_topmost)
         self.menu.add_separator()
         self.menu.add_command(label="打开局域网监控页", command=actions.open_lan_dashboard)
+        self.menu.add_command(label="打开 AriaNg 下载页", command=lambda: actions.open_url(f"http://127.0.0.1:{config.MONITOR_HTTP_PORT}/ariang"))
         self.menu.add_command(label="打开 AstrBot 控制台", command=actions.open_astrbot_webui)
         self.menu.add_command(label="启动 Antigravity", command=actions.launch_antigravity)
         self.menu.add_separator()
@@ -406,6 +411,40 @@ class XiaoyuDesktopWidget:
             self.mini_frame.pack_forget()
             self.body.pack(fill="x")
             self.btn_mini.config(text="—")
+
+    def _calibrate_gemini_balance(self) -> None:
+        bal_file = Path(__file__).parent / "gemini_balance.json"
+        cur_init = 800.0
+        cur_rate = 152.0
+        cur_ccy = "JPY"
+        cur_sym = "¥"
+        if bal_file.exists():
+            try:
+                old = json.loads(bal_file.read_text(encoding="utf-8-sig"))
+                cur_init = float(old.get("initial_balance") or 800.0)
+                cur_rate = float(old.get("usd_rate") or 152.0)
+                cur_ccy = str(old.get("currency") or "JPY")
+                cur_sym = str(old.get("symbol") or "¥")
+            except Exception:
+                pass
+        val = simpledialog.askfloat(
+            "校准 Gemini 余额",
+            f"请输入当前 Gemini 可用余额（单位：{cur_ccy}，如 800）：",
+            initialvalue=cur_init,
+            minvalue=0.0,
+            parent=self.root,
+        )
+        if val is None:
+            return
+        data = {
+            "currency": cur_ccy,
+            "symbol": cur_sym,
+            "initial_balance": round(float(val), 2),
+            "usd_rate": cur_rate,
+            "since_local": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        bal_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._tick(force_usage=True)
 
     def _on_restart(self) -> None:
         self.btn_restart.config(text="重启中...", fg=WARN)
@@ -445,9 +484,15 @@ class XiaoyuDesktopWidget:
         nn_dot = "●" if sv["neronet"]["online"] else "○"
         t = s.get("temps") or {}
         cpu_t_str = f" {t['cpu_c']:.0f}°C" if t.get("cpu_c") is not None else ""
+        g_bal = g.get("balance") or {}
+        gem_mini = (
+            f"Gem剩{g_bal['symbol']}{g_bal['remaining']:.0f}"
+            if g_bal.get("enabled")
+            else f"${g['month_usd']:.2f}"
+        )
         self.mini_lbl.config(
             text=f"CPU {s['cpu_percent']:.0f}%{cpu_t_str} | RAM {s['ram_used_gb']}/{s['ram_total_gb']}G | "
-            f"AB{ab_dot} NN{nn_dot} | ${g['month_usd']:.2f} ¥{q['month_cny']:.2f}"
+            f"AB{ab_dot} NN{nn_dot} | {gem_mini} ¥{q['month_cny']:.2f}"
         )
 
         # Full card
@@ -500,11 +545,24 @@ class XiaoyuDesktopWidget:
 
         # API Usage
         self.api_title.config(text=f"API 用量（{u['month']} · 更新 {u['updated_at']}）")
-        self.gem_val.config(text=f"${g['month_usd']:.3f} ({g['pct']:.0f}%)")
-        self.gem_bar.set_value(g["pct"], _bar_color(g["pct"]))
-        self.gem_sub.config(
-            text=f"今日 ${g['today_usd']:.3f} ({g['today_calls']}次) · 本月 {g['month_calls']}次 (私{g['month_private']}/群{g['month_group']})"
-        )
+        if g_bal.get("enabled"):
+            sym = g_bal["symbol"]
+            self.gem_title.config(text=f"Gemini ({g_bal['currency']} {sym}{g_bal['initial']:.0f})")
+            self.gem_val.config(
+                text=f"剩 {sym}{g_bal['remaining']:.1f} / 花 {sym}{g_bal['spent']:.1f} ({g['pct']:.0f}%)"
+            )
+            self.gem_bar.set_value(g["pct"], _bar_color(g["pct"]))
+            free_m = g.get("free_month_calls", 0)
+            self.gem_sub.config(
+                text=f"校准后 {g_bal['since_calls']}次 · 免费层 {free_m}次 · 今日 ${g['today_usd']:.3f} ({g['today_calls']}次)"
+            )
+        else:
+            self.gem_title.config(text=f"Gemini (${g['budget_usd']:.0f})")
+            self.gem_val.config(text=f"${g['month_usd']:.3f} ({g['pct']:.0f}%)")
+            self.gem_bar.set_value(g["pct"], _bar_color(g["pct"]))
+            self.gem_sub.config(
+                text=f"今日 ${g['today_usd']:.3f} ({g['today_calls']}次) · 本月 {g['month_calls']}次 (私{g['month_private']}/群{g['month_group']})"
+            )
 
         off = q.get("official")
         if off and off.get("ok"):
