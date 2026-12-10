@@ -30,6 +30,10 @@ NERONET_WEBUI_PORT = 5099
 CLASH_PROXY_PORT = 7897
 MONITOR_HTTP_PORT = 6188
 LHM_DATA_URL = "http://127.0.0.1:8085/data.json"
+ARIA2_RPC_PORT = 6800
+ARIA2_RPC_URL = f"http://127.0.0.1:{ARIA2_RPC_PORT}/jsonrpc"
+ARIA2_CONF_PATH = HOME / "aria2" / "aria2.conf"
+ARIANG_HTML_PATH = HOME / "aria2" / "ariang" / "index.html"
 
 # Quick links
 URL_ASTRBOT_WEBUI = f"http://127.0.0.1:{ASTRBOT_WEBUI_PORT}"
