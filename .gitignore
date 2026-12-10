@@ -5,3 +5,4 @@ crash.log
 __pycache__/
 *.pyc
 lhm/
+gemini_balance.json
