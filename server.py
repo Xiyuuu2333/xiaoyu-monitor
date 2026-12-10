@@ -59,6 +59,19 @@ DASHBOARD_HTML = """<!doctype html>
     border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; font-size: 12px;
   }
   .btn:hover { border-color: var(--accent); }
+  .dl-row { display: flex; gap: 8px; margin-top: 8px; }
+  .dl-input {
+    flex: 1; background: #111520; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 13px; outline: none;
+  }
+  .dl-input:focus { border-color: var(--accent); }
+  .dl-btn {
+    background: #2563eb; color: #fff; border: none; border-radius: 8px;
+    padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+  .dl-btn:hover { background: #3b82f6; }
+  .dl-btn:disabled { opacity: .5; cursor: not-allowed; }
+  .dl-msg { font-size: 12px; margin-top: 6px; min-height: 18px; }
 </style>
 </head>
 <body>
@@ -116,6 +129,18 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="sub" id="agy-sub" style="margin-top:8px;">-</div>
   </div>
 
+  <div class="card" style="margin-bottom:12px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <h2 style="margin-bottom:0;">⬇ Aria2 远程下载 <span id="aria2-stat" style="color:var(--text);font-weight:400;margin-left:6px;">检测中...</span></h2>
+      <a class="btn" id="ariang-link" href="/ariang" target="_blank" style="padding:4px 10px;">📊 打开 AriaNg 查看进度 ↗</a>
+    </div>
+    <div class="dl-row">
+      <input class="dl-input" id="dl-url" type="text" placeholder="粘贴 HTTP/HTTPS 直链或 magnet:? 磁力链接，回车即可开始下载..." onkeydown="if(event.key==='Enter')startDownload()">
+      <button class="dl-btn" id="dl-btn" onclick="startDownload()">开始下载</button>
+    </div>
+    <div class="dl-msg" id="dl-msg"></div>
+  </div>
+
   <div class="card">
     <h2>快捷入口</h2>
     <div class="links" id="links"></div>
@@ -162,7 +187,8 @@ async function refresh(){
       ['OneBot WS', sv.onebot_ws.online, sv.onebot_ws.online ? '已连接' : '断开'],
       ['QQ NT', sv.qq.online, sv.qq.ram_mb ? sv.qq.ram_mb + 'MB' : ''],
       ['Clash 代理', sv.clash.online, ':7897'],
-      ['Antigravity', sv.antigravity.online, sv.antigravity.ram_mb ? sv.antigravity.ram_mb + 'MB' : '未运行']
+      ['Antigravity', sv.antigravity.online, sv.antigravity.ram_mb ? sv.antigravity.ram_mb + 'MB' : '未运行'],
+      ['Aria2 下载', sv.aria2 && sv.aria2.online, sv.aria2 && sv.aria2.online ? (sv.aria2.ram_mb + 'MB') : '离线']
     ];
     document.getElementById('services').innerHTML = items.map(([n,on,meta]) =>
       `<div class="pill"><span><i class="dot ${on?'on':'off'}"></i>${n}</span><span style="color:var(--muted)">${meta}</span></div>`
@@ -171,10 +197,16 @@ async function refresh(){
 
     document.getElementById('month').textContent = u.month;
     const g = u.gemini, q = u.qwen, a = u.antigravity_activity;
-    document.getElementById('gem-val').textContent = '$' + g.month_usd.toFixed(3) + ' / $' + g.budget_usd + ' (' + g.pct + '%)';
     const gb = document.getElementById('gem-bar');
     gb.style.width = g.pct + '%'; gb.className = 'fill ' + barClass(g.pct);
-    document.getElementById('gem-sub').textContent = `今日 $${g.today_usd.toFixed(3)} (${g.today_calls}次) · 本月 ${g.month_calls}次 (私聊${g.month_private}/群聊${g.month_group})`;
+    if (g.balance && g.balance.enabled) {
+      const b = g.balance;
+      document.getElementById('gem-val').textContent = `剩 ${b.symbol}${b.remaining.toFixed(1)} / 花 ${b.symbol}${b.spent.toFixed(1)} (${g.pct}%)`;
+      document.getElementById('gem-sub').textContent = `校准后 ${b.since_calls}次 (${b.currency} ${b.symbol}${b.initial}) · 免费层 ${g.free_month_calls||0}次 · 今日 $${g.today_usd.toFixed(3)} (${g.today_calls}次)`;
+    } else {
+      document.getElementById('gem-val').textContent = '$' + g.month_usd.toFixed(3) + ' / $' + g.budget_usd + ' (' + g.pct + '%)';
+      document.getElementById('gem-sub').textContent = `今日 $${g.today_usd.toFixed(3)} (${g.today_calls}次) · 本月 ${g.month_calls}次 (私聊${g.month_private}/群聊${g.month_group})`;
+    }
 
     const qb = document.getElementById('qwen-bar');
     qb.style.width = q.pct + '%'; qb.className = 'fill ' + barClass(q.pct);
@@ -190,6 +222,17 @@ async function refresh(){
     document.getElementById('agy-sub').textContent = `Antigravity：5h ${a.h5_calls||0}轮 (${fmtTok(a.h5_tokens||0)}) · 7d ${a.d7_calls||0}轮 (${fmtTok(a.d7_tokens||0)})（${a.note}）`;
 
     const host = location.hostname;
+    if (sv.aria2) {
+      const a2 = sv.aria2;
+      const spd = a2.speed_kbs >= 1024 ? (a2.speed_kbs/1024).toFixed(2)+' MB/s' : a2.speed_kbs.toFixed(1)+' KB/s';
+      document.getElementById('aria2-stat').textContent = a2.online
+        ? `● 在线 · 活跃 ${a2.active} / 等待 ${a2.waiting} · ${spd}`
+        : '○ 离线';
+      const ariangUrl = a2.secret_b64
+        ? `/ariang#!/settings/rpc/set/http/${host}/${a2.rpc_port}/jsonrpc/${a2.secret_b64}`
+        : '/ariang';
+      document.getElementById('ariang-link').href = ariangUrl;
+    }
     document.getElementById('links').innerHTML = `
       <a class="btn" href="http://${host}:6185" target="_blank">🤖 AstrBot WebUI</a>
       <a class="btn" href="http://${host}:5099" target="_blank">🌐 NeroNet 管理页</a>
@@ -197,6 +240,37 @@ async function refresh(){
       <a class="btn" href="https://bailian.console.aliyun.com/?tab=model#/model-usage" target="_blank">🧾 阿里云百炼用量</a>
     `;
   } catch (e) {}
+}
+async function startDownload(){
+  const inp = document.getElementById('dl-url');
+  const btn = document.getElementById('dl-btn');
+  const msg = document.getElementById('dl-msg');
+  const url = (inp.value || '').trim();
+  if (!url) { msg.style.color = 'var(--warn)'; msg.textContent = '请先粘贴下载链接或磁力链接'; return; }
+  btn.disabled = true; btn.textContent = '提交中...';
+  msg.style.color = 'var(--muted)'; msg.textContent = '正在发送给 Aria2...';
+  try {
+    const r = await fetch('/api/aria2/add', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({url})
+    });
+    const d = await r.json();
+    if (d.ok) {
+      msg.style.color = 'var(--ok)';
+      msg.textContent = `✅ 已开始下载（共 ${d.count} 个任务，GID: ${(d.gids||[]).join(', ')}）— 可点击右上角打开 AriaNg 查看进度`;
+      inp.value = '';
+      setTimeout(refresh, 800);
+    } else {
+      msg.style.color = 'var(--err)';
+      msg.textContent = '❌ 提交失败：' + (d.error || '未知错误');
+    }
+  } catch (e) {
+    msg.style.color = 'var(--err)';
+    msg.textContent = '❌ 请求异常：' + e;
+  } finally {
+    btn.disabled = false; btn.textContent = '开始下载';
+  }
 }
 refresh();
 setInterval(refresh, 5000);
@@ -220,6 +294,21 @@ def start_lan_server(collector: "MonitorCollector") -> ThreadingHTTPServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif self.path.startswith("/ariang"):
+                if config.ARIANG_HTML_PATH.exists():
+                    body = config.ARIANG_HTML_PATH.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = "AriaNg 未安装".encode("utf-8")
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
             else:
                 body = DASHBOARD_HTML.encode("utf-8")
                 self.send_response(200)
@@ -227,6 +316,25 @@ def start_lan_server(collector: "MonitorCollector") -> ThreadingHTTPServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path == "/api/aria2/add":
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                    raw = self.rfile.read(min(length, 65536)).decode("utf-8", errors="ignore")
+                    data = json.loads(raw) if raw else {}
+                    res = collector.aria2_add_uris(str(data.get("url") or ""))
+                except Exception as e:
+                    res = {"ok": False, "error": str(e)}
+                body = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
 
     httpd = ThreadingHTTPServer(("0.0.0.0", config.MONITOR_HTTP_PORT), Handler)
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
