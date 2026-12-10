@@ -1,6 +1,7 @@
 """Read-only system, service, and compliant API usage collector."""
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import json
 import os
@@ -196,6 +197,50 @@ class MonitorCollector:
                 self._last_cpu_pct = round(min(100.0, max(0.0, (busy / total) * 100.0)), 1)
             return self._last_cpu_pct
 
+    def get_aria2_secret(self) -> str:
+        try:
+            if config.ARIA2_CONF_PATH.exists():
+                for line in config.ARIA2_CONF_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = line.strip()
+                    if s.startswith("rpc-secret="):
+                        return s.split("=", 1)[1].strip()
+        except Exception:
+            pass
+        return ""
+
+    def aria2_rpc(self, method: str, extra_params: list[Any] | None = None, timeout: float = 3.0) -> dict[str, Any]:
+        secret = self.get_aria2_secret()
+        params: list[Any] = [f"token:{secret}"] if secret else []
+        if extra_params:
+            params.extend(extra_params)
+        payload = json.dumps({"jsonrpc": "2.0", "id": "xiaoyu", "method": method, "params": params}).encode("utf-8")
+        req = urllib.request.Request(
+            config.ARIA2_RPC_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        with self._no_proxy_opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    def aria2_add_uris(self, raw_text: str) -> dict[str, Any]:
+        lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+        if not lines:
+            return {"ok": False, "error": "请输入下载链接或磁力链接"}
+        gids: list[str] = []
+        errors: list[str] = []
+        for url in lines:
+            try:
+                res = self.aria2_rpc("aria2.addUri", [[url]], timeout=5.0)
+                if "result" in res:
+                    gids.append(str(res["result"]))
+                else:
+                    errors.append(str(res.get("error") or "未知 RPC 错误"))
+            except Exception as e:
+                errors.append(str(e))
+        if gids:
+            return {"ok": True, "gids": gids, "count": len(gids), "errors": errors}
+        return {"ok": False, "error": "; ".join(errors) or "添加下载失败"}
+
     def collect_system(self) -> dict[str, Any]:
         cpu = self._sample_cpu_percent()
         vm = psutil.virtual_memory()
@@ -242,6 +287,7 @@ class MonitorCollector:
         qq_running = False
         agy_mb = 0.0
         agy_running = False
+        aria2_mb = 0.0
 
         for proc in psutil.process_iter(["pid", "name", "memory_info"]):
             try:
@@ -259,6 +305,8 @@ class MonitorCollector:
                 elif "antigravity" in name:
                     agy_running = True
                     agy_mb += rss_mb
+                elif name == "aria2c.exe":
+                    aria2_mb += rss_mb
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
@@ -299,8 +347,31 @@ class MonitorCollector:
                 "online": agy_running,
                 "ram_mb": round(agy_mb, 1),
             },
+            "aria2": self._collect_aria2_stat(config.ARIA2_RPC_PORT in listening_ports, round(aria2_mb, 1)),
             "watchdog": watchdog_line,
         }
+
+    def _collect_aria2_stat(self, online: bool, ram_mb: float) -> dict[str, Any]:
+        sec = self.get_aria2_secret()
+        sec_b64 = base64.b64encode(sec.encode("utf-8")).decode("ascii") if sec else ""
+        info: dict[str, Any] = {
+            "online": online,
+            "ram_mb": ram_mb,
+            "active": 0,
+            "waiting": 0,
+            "speed_kbs": 0.0,
+            "rpc_port": config.ARIA2_RPC_PORT,
+            "secret_b64": sec_b64,
+        }
+        if online:
+            try:
+                res = self.aria2_rpc("aria2.getGlobalStat", timeout=1.2).get("result") or {}
+                info["active"] = int(res.get("numActive") or 0)
+                info["waiting"] = int(res.get("numWaiting") or 0)
+                info["speed_kbs"] = round(int(res.get("downloadSpeed") or 0) / 1024.0, 1)
+            except Exception:
+                pass
+        return info
 
     def collect_usage(self, force: bool = False) -> dict[str, Any]:
         now = time.time()
@@ -321,8 +392,26 @@ class MonitorCollector:
             "month_cached": 0,
             "month_out": 0,
             "month_usd": 0.0,
+            "free_today_calls": 0,
+            "free_month_calls": 0,
+            "since_calls": 0,
+            "since_usd": 0.0,
             "budget_usd": config.GEMINI_MONTHLY_BUDGET_USD,
+            "balance": {"enabled": False},
         }
+        bal_cfg: dict[str, Any] = {}
+        bal_since_dt: dt.datetime | None = None
+        bal_file = Path(__file__).parent / "gemini_balance.json"
+        if bal_file.exists():
+            try:
+                bal_cfg = json.loads(bal_file.read_text(encoding="utf-8-sig"))
+                if bal_cfg.get("since_local"):
+                    bal_since_dt = dt.datetime.strptime(
+                        str(bal_cfg["since_local"]).strip(), "%Y-%m-%d %H:%M:%S"
+                    ).replace(tzinfo=LOCAL_TZ)
+            except Exception:
+                bal_cfg = {}
+                bal_since_dt = None
         qwen = {
             "today_calls": 0,
             "today_cny": 0.0,
@@ -357,23 +446,31 @@ class MonitorCollector:
                     t_out = int(t_out or 0)
                     pid_l = (pid or "").lower()
                     if "gemini" in pid_l:
-                        cost = (
-                            t_in * config.GEMINI_PRICE_INPUT_PER_M
-                            + t_cached * config.GEMINI_PRICE_CACHED_PER_M
-                            + t_out * config.GEMINI_PRICE_OUTPUT_PER_M
-                        ) / 1_000_000.0
-                        gemini["month_calls"] += 1
-                        gemini["month_in"] += t_in
-                        gemini["month_cached"] += t_cached
-                        gemini["month_out"] += t_out
-                        gemini["month_usd"] += cost
-                        if umo and "GroupMessage" in umo:
-                            gemini["month_group"] += 1
+                        if "free" in pid_l:
+                            gemini["free_month_calls"] += 1
+                            if d_str == today_str:
+                                gemini["free_today_calls"] += 1
                         else:
-                            gemini["month_private"] += 1
-                        if d_str == today_str:
-                            gemini["today_calls"] += 1
-                            gemini["today_usd"] += cost
+                            cost = (
+                                t_in * config.GEMINI_PRICE_INPUT_PER_M
+                                + t_cached * config.GEMINI_PRICE_CACHED_PER_M
+                                + t_out * config.GEMINI_PRICE_OUTPUT_PER_M
+                            ) / 1_000_000.0
+                            gemini["month_calls"] += 1
+                            gemini["month_in"] += t_in
+                            gemini["month_cached"] += t_cached
+                            gemini["month_out"] += t_out
+                            gemini["month_usd"] += cost
+                            if umo and "GroupMessage" in umo:
+                                gemini["month_group"] += 1
+                            else:
+                                gemini["month_private"] += 1
+                            if d_str == today_str:
+                                gemini["today_calls"] += 1
+                                gemini["today_usd"] += cost
+                            if bal_since_dt is not None and t_local >= bal_since_dt:
+                                gemini["since_calls"] += 1
+                                gemini["since_usd"] += cost
                     elif "qwen" in pid_l:
                         cost = (
                             t_in * config.QWEN_PRICE_INPUT_PER_M
@@ -437,9 +534,27 @@ class MonitorCollector:
 
         gemini["today_usd"] = round(gemini["today_usd"], 4)
         gemini["month_usd"] = round(gemini["month_usd"], 4)
-        gemini["pct"] = round(
-            min(100.0, (gemini["month_usd"] / max(0.01, gemini["budget_usd"])) * 100.0), 1
-        )
+        gemini["since_usd"] = round(gemini["since_usd"], 4)
+        if bal_cfg and float(bal_cfg.get("initial_balance") or 0) > 0:
+            init_b = float(bal_cfg["initial_balance"])
+            rate = float(bal_cfg.get("usd_rate") or 1.0)
+            spent_local = round(gemini["since_usd"] * rate, 2)
+            rem_local = round(max(0.0, init_b - spent_local), 2)
+            gemini["balance"] = {
+                "enabled": True,
+                "currency": str(bal_cfg.get("currency") or "JPY"),
+                "symbol": str(bal_cfg.get("symbol") or "¥"),
+                "initial": init_b,
+                "spent": spent_local,
+                "remaining": rem_local,
+                "since_calls": gemini["since_calls"],
+                "since_local": str(bal_cfg.get("since_local") or ""),
+            }
+            gemini["pct"] = round(min(100.0, (spent_local / max(0.01, init_b)) * 100.0), 1)
+        else:
+            gemini["pct"] = round(
+                min(100.0, (gemini["month_usd"] / max(0.01, gemini["budget_usd"])) * 100.0), 1
+            )
         qwen["today_cny"] = round(qwen["today_cny"], 4)
         qwen["month_cny"] = round(qwen["month_cny"], 4)
         qwen["pct"] = round(
